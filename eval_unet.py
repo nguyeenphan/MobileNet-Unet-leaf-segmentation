@@ -1,99 +1,64 @@
-import logging
 import os
-
 import cv2
-import matplotlib.pyplot as plt
-import numpy as np
 import torch
-from sklearn.model_selection import KFold
-from torch.utils.data import DataLoader
+import numpy as np
+from glob import glob
+from tqdm import tqdm
 from torchvision.transforms import Compose, Resize, ToTensor
-
-from dataset import MaskDataset, get_img_files
 from nets.MobileNetV2_unet import MobileNetV2_unet
+from PIL import Image
+from config import IMG_DIR
 
-np.random.seed(1)
-torch.backends.cudnn.deterministic = True
-torch.manual_seed(1)
-
-# %%
-N_CV = 5
+# --- Config ---
 IMG_SIZE = 224
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "mps")
+MODEL_PATH = "models/ori_model/best_model.pth"   # chỉnh lại nếu cần
+OUT_DIR = "outputs/predict_ori_augmented_500"              # folder output
 
-RANDOM_STATE = 1
+# --- Dataset ---
+test_images_dir = os.path.join(IMG_DIR, "test_images")
+test_files = sorted(glob(f"{test_images_dir}/*.png"))
 
-EXPERIMENT = 'train_unet'
-OUT_DIR = 'outputs/{}'.format(EXPERIMENT)
+# --- Transform ---
+transform = Compose([
+    Resize((IMG_SIZE, IMG_SIZE)),
+    ToTensor(),
+])
 
+# --- Helper: ensure output dir ---
+os.makedirs(OUT_DIR, exist_ok=True)
 
-# %%
-def get_data_loaders(val_files):
-    val_transform = Compose([
-        Resize((IMG_SIZE, IMG_SIZE)),
-        ToTensor(),
-    ])
+# --- Load Model ---
+print(f"🟢 Loading model from {MODEL_PATH}")
+model = MobileNetV2_unet()
+state_dict = torch.load(MODEL_PATH, map_location=DEVICE)
+model.load_state_dict(state_dict)
+model.to(DEVICE)
+model.eval()
 
-    val_loader = DataLoader(MaskDataset(val_files, val_transform),
-                            batch_size=1,
-                            shuffle=False,
-                            pin_memory=True,
-                            num_workers=4)
-
-    return val_loader
-
-
-def evaluate():
-    img_size = (IMG_SIZE, IMG_SIZE)
-    n_shown = 0
-
-    image_files = get_img_files()
-    kf = KFold(n_splits=N_CV, random_state=RANDOM_STATE, shuffle=True)
-
-    device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
-
-    for n, (train_idx, val_idx) in enumerate(kf.split(image_files)):
-        val_files = image_files[val_idx]
-        data_loader = get_data_loaders(val_files)
-
-        model = MobileNetV2_unet()
-        model.load_state_dict(torch.load('{}/{}-best.pth'.format(OUT_DIR, n)))
-        model.to(device)
-        model.eval()
-
-        with torch.no_grad():
-            for inputs, labels in data_loader:
-                inputs = inputs.to(device)
-                labels = labels.to(device)
-                outputs = model(inputs)
-
-                for i, l, o in zip(inputs, labels, outputs):
-                    i = i.cpu().numpy().transpose((1, 2, 0)) * 255
-                    l = l.cpu().numpy().reshape(*img_size) * 255
-                    o = o.cpu().numpy().reshape(int(IMG_SIZE / 2), int(IMG_SIZE / 2)) * 255
-
-                    i = cv2.resize(i.astype(np.uint8), img_size)
-                    l = cv2.resize(l.astype(np.uint8), img_size)
-                    o = cv2.resize(o.astype(np.uint8), img_size)
-
-                    plt.subplot(131)
-                    plt.imshow(i)
-                    plt.subplot(132)
-                    plt.imshow(l)
-                    plt.subplot(133)
-                    plt.imshow(o)
-                    plt.show()
-                    n_shown += 1
-                    if n_shown > 10:
-                        return
+# --- Evaluate ---
+print(f"🚀 Running inference on {len(test_files)} test images...")
+for img_path in tqdm(test_files):
+    # Read & preprocess image
+    img = cv2.imread(img_path)
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    img_pil = Image.fromarray(img_rgb)
+    img_tensor = transform(img_pil).unsqueeze(0).to(DEVICE)
 
 
-if __name__ == '__main__':
-    if not os.path.exists(OUT_DIR):
-        os.makedirs(OUT_DIR)
+    # Forward pass
+    with torch.no_grad():
+        pred = model(img_tensor)
+        pred_mask = pred.squeeze().cpu().numpy()
+        pred_mask = (pred_mask > 0.5).astype(np.uint8) * 255  # thresholding
+        pred_mask = cv2.resize(pred_mask, (224, 224), interpolation=cv2.INTER_NEAREST)
 
-    logger = logging.getLogger("logger")
-    logger.setLevel(logging.DEBUG)
-    if not logger.hasHandlers():
-        logger.addHandler(logging.FileHandler(filename="outputs/{}.log".format(EXPERIMENT)))
+    # Resize back to original size
+    pred_mask = cv2.resize(pred_mask, (img.shape[1], img.shape[0]))
 
-    evaluate()
+    # Save predicted mask
+    base_name = os.path.basename(img_path)
+    out_path = os.path.join(OUT_DIR, base_name)
+    cv2.imwrite(out_path, pred_mask)
+
+print(f"Done! Predicted masks saved in: {OUT_DIR}")

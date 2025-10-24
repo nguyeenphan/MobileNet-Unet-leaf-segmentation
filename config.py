@@ -1,2 +1,1 @@
-IMG_DIR = 'data/raw'
-
+IMG_DIR = 'data/aug'

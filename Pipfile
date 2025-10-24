@@ -17,6 +17,7 @@ torch = "*"
 tensorboardx = "*"
 torchsummary = "*"
 opencv-python = "*"
+albumentations = "*"
 
 [requires]
 python_version = "3.6"
